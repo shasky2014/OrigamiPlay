@@ -43,8 +43,14 @@ stage.render_frame(handle, 0.5, 0.0, null, '[0.96,0.95,0.93]', '[0.82,0.84,0.88]
 ```
 
 另有 `grid_height()` / `set_grid_height(z)`、`orbit` / `zoom` / `set_zoom_level` / `reset_camera_keep_zoom` / `resize` /
-`set_clear_color`，以及 `stage_info()`（含 `gridHeight` / `gridHeightRange`）。
+`set_clear_color`、`set_paper_texture`，以及 `stage_info()`（含 `gridHeight` / `gridHeightRange`）。
 `build_render_mesh` 仍保留为纯数据 API，供不使用 WebGPU 的第三方自行渲染顶点缓冲。
+
+**3D 纸面纹理（含 `<text>` 等非折痕图形）**：与桌面端由 resvg 光栅化不同，浏览器沙箱无法访问系统字体字节，
+故改由 JS 用浏览器渲染 SVG 原图（`<img>` + Canvas，天然使用系统字体）得到非预乘 RGBA，再调用
+`stage.set_paper_texture(pixels, width, height, viewbox_w, viewbox_h)` 上传（内部转预乘，并按 `viewBox`
+生成 UV 对齐纸面，须在 `render_frame` 之前调用）。`web/player.js` 的 `loadSvg` 已自动完成该流程；
+纹理最长边 1024、不加细线加粗，与桌面 `rasterize_svg_texture` 对齐。
 WebGPU 要求：Chrome/Edge 113+、Safari 26+、Firefox 141+，且须安全上下文（localhost / HTTPS）。
 
 ## API

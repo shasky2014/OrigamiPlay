@@ -81,14 +81,29 @@ pub fn parse_svg(input: &[u8]) -> Result<ParseReport<(CreasePattern, SvgVisual)>
     let mut warnings: Vec<ParseIssue> = Vec::new();
     let mut next_id = 0i32;
     let mut has_outline = false;
+    // 只解析 <svg> 根（level 1）及其直接子元素（level 2）。
+    // <g> 等容器内的图形不生成折痕 / 装饰几何，仅由 resvg 作为贴图渲染。
+    let mut depth = 0usize;
 
     loop {
         let event = reader.read_event().map_err(|e| {
             ParseIssue::error(ParseError::SvgParse, format!("XML 解析失败: {e}"))
         })?;
+        let level = match &event {
+            Event::Start(_) => {
+                depth += 1;
+                depth
+            }
+            Event::Empty(_) => depth + 1,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            _ => 0,
+        };
         match event {
             Event::Eof => break,
-            Event::Start(e) | Event::Empty(e) => {
+            Event::Start(e) | Event::Empty(e) if level <= 2 => {
                 let tag = String::from_utf8_lossy(&e.local_name().into_inner()).into_owned();
                 let attrs = collect_attrs(&e);
                 if tag == "svg" {
@@ -604,6 +619,23 @@ mod tests {
         let face = &cp.faces[face_id as usize];
         assert!(face.vertices.iter().all(|p| p.y <= 50.1));
         assert_eq!(visual.opacity.get(&cp.decorations[0].id), Some(&0.7));
+    }
+
+    #[test]
+    fn nested_group_elements_are_ignored() {
+        // 只解析 <svg> 直接子元素；<g> 内的折痕与装饰图形不生成几何。
+        let svg = r##"<svg viewBox="0 0 100 100">
+            <rect x="0" y="0" width="100" height="100" fill="none" stroke="#000000"/>
+            <line x1="0" y1="50" x2="100" y2="50" stroke="#ff0000" data-steps="1:0.5"/>
+            <g transform="translate(10,10)">
+                <line x1="0" y1="0" x2="100" y2="0" stroke="#0000ff" data-steps="1:-0.5"/>
+                <path d="M0 0 L10 10" fill="#010101"/>
+            </g>
+        </svg>"##;
+        let report = parse_svg(svg.as_bytes()).unwrap();
+        let (cp, _) = report.value;
+        assert_eq!(cp.creases.len(), 1);
+        assert!(cp.decorations.is_empty());
     }
 
     #[test]

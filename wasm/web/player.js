@@ -33,6 +33,47 @@ export { webgpu_supported, stage_info, WebStage };
 
 export const DEFAULT_STEP_DURATION = 1.0;
 export const MIN_STEP_DURATION = 0.05;
+
+/** 与桌面 rasterize_svg_texture 一致：纹理最长边 1024，按 viewBox 等比铺满。 */
+const PAPER_TEXTURE_MAX_EDGE = 1024;
+
+/**
+ * 用浏览器把整张 SVG 原图（含 <text> 等非折痕图形）光栅化为非预乘 RGBA。
+ * 浏览器渲染 <img>/SVG 时使用系统字体，因此可正确显示文字，无需 wasm 内嵌字体。
+ * 返回 { pixels: Uint8Array, width, height }。
+ */
+function rasterizeSvgInBrowser(svg, vbW, vbH) {
+  return new Promise((resolve, reject) => {
+    const w = Math.max(vbW, 1);
+    const h = Math.max(vbH, 1);
+    const scale = PAPER_TEXTURE_MAX_EDGE / Math.max(w, h);
+    const width = Math.max(1, Math.round(w * scale));
+    const height = Math.max(1, Math.round(h * scale));
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        const data = ctx.getImageData(0, 0, width, height).data;
+        resolve({ pixels: new Uint8Array(data.buffer), width, height });
+      } catch (e) {
+        reject(e);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('浏览器 SVG 纹理光栅化失败'));
+    };
+    img.src = url;
+  });
+}
 export const MAX_STEP_DURATION = 10.0;
 const STEP_EPS = 1e-4;
 const MIN_ZOOM = 0.2;
@@ -137,6 +178,7 @@ export class OrigamiPlayer {
     this.baseFaceAuto = null;
     this.info = null;
     this.status = '等待载入 SVG';
+    this._textureSeq = 0; // 防连续 loadSvg 时过期纹理回写
 
     // 相机代理：转发到 Rust Stage（与桌面同一套 OrbitCamera）。
     // getter/setter 的 this 指向 camera 字面量本身，故捕获 player 实例引用。
@@ -270,7 +312,24 @@ export class OrigamiPlayer {
     this.status = `已载入 ${label}`;
     this.draw();
     this.emit();
+    this._loadPaperTexture(svg, parsed.visual.width, parsed.visual.height);
     return this.info;
+  }
+
+  /** 浏览器光栅化 SVG 原图并上传为 3D 纸面纹理（含文字，走系统字体）。 */
+  async _loadPaperTexture(svg, vbW, vbH) {
+    const seq = ++this._textureSeq;
+    try {
+      const { pixels, width, height } = await rasterizeSvgInBrowser(svg, vbW, vbH);
+      if (seq !== this._textureSeq) return; // 已有更新的 SVG，丢弃旧纹理
+      this.webStage.set_paper_texture(pixels, width, height, vbW, vbH);
+      this.draw(); // 纹理就绪后重绘，让纸面立刻显示文字 / 图形
+    } catch (error) {
+      if (seq === this._textureSeq) {
+        this.status = `纸面纹理生成失败：${error}`;
+        this.emit();
+      }
+    }
   }
 
   /** 取 p 时刻的 3D 几何摘要（build_scene，供 API 核对）。 */

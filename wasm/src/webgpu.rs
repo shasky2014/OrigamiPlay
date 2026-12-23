@@ -129,6 +129,41 @@ impl WebStage {
         Ok(())
     }
 
+    /// 上传浏览器光栅化的 SVG 原图作为 3D 纸面纹理（含 `<text>` 等非折痕图形）。
+    ///
+    /// `pixels` 为 Canvas `getImageData` 的**非预乘** RGBA（长度须 ≥ `width*height*4`），
+    /// 内部转为预乘后上传（paper shader 按 `t.rgb + base*(1-t.a)` 合成）；
+    /// `viewbox_w` / `viewbox_h` 为 SVG viewBox 宽高，用于 UV `(x/w, 1-y/h)` 归一化，
+    /// 须与桌面 `rasterize_svg_texture` 的 viewBox 一致。须在 `render_frame` /
+    /// `render_frame_rgba`（内部调用 `update_paper`）之前调用。
+    pub fn set_paper_texture(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        viewbox_w: f32,
+        viewbox_h: f32,
+    ) -> Result<(), JsValue> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let needed = (width as usize) * (height as usize) * 4;
+        if pixels.len() < needed {
+            return Err(JsValue::from_str(&format!(
+                "纸面纹理像素不足: 需要 {needed} 字节，实际 {}",
+                pixels.len()
+            )));
+        }
+        let mut premul = pixels[..needed].to_vec();
+        premultiply_rgba(&mut premul);
+        self.stage.set_paper_texture(&origami_render::SvgTexture {
+            pixels: premul,
+            width,
+            height,
+            viewbox: (viewbox_w.max(1.0), viewbox_h.max(1.0)),
+        });
+        Ok(())
+    }
+
     /// 轨道相机：左键拖拽旋转（屏幕位移逻辑像素），与桌面 `Stage::orbit` 一致。
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.stage.orbit([dx, dy]);
@@ -408,6 +443,30 @@ fn rgb3(text: &str) -> Result<[f32; 3], JsValue> {
         return Err(JsValue::from_str("配色须为 [r,g,b]"));
     }
     Ok([v[0], v[1], v[2]])
+}
+
+/// Canvas `getImageData` 输出非预乘 RGBA，转为 paper shader 期望的预乘 RGBA。
+fn premultiply_rgba(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premultiply_keeps_opaque_and_scales_alpha() {
+        let mut px = vec![255, 128, 0, 255, 255, 128, 0, 128, 255, 128, 0, 0];
+        premultiply_rgba(&mut px);
+        assert_eq!(&px[0..4], &[255, 128, 0, 255]);
+        assert_eq!(&px[4..8], &[128, 64, 0, 128]);
+        assert_eq!(&px[8..12], &[0, 0, 0, 0]);
+    }
 }
 
 /// 检测浏览器 WebGPU 支持（供 UI 提示 / 回退决策）。
