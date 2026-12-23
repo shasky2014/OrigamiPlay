@@ -20,6 +20,7 @@ cd wasm && ./build.sh
 ```
 
 产物：
+
 - `wasm/pkg/`：`--target web`，给浏览器 ESM 用（`origami_wasm.js` / `_bg.wasm` / `.d.ts`）；
 - `wasm/pkg-node/`：`--target nodejs`，给 Node.js `require` 用（同样三件套）。
 
