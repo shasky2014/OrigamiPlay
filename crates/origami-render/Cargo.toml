@@ -1,0 +1,25 @@
+[package]
+name = "origami-render"
+description = "把 FoldState 渲染为像素：wgpu 3D 舞台 + 2D 悬浮窗 + 导出帧源（契约 03 §3.3）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+origami-core = { path = "../origami-core" }
+origami-geometry = { path = "../origami-geometry" }
+wgpu = "30"
+# 纯 Rust SVG 渲染（usvg 解析 + tiny-skia 光栅化），WASM 兼容（契约 03 §3.3）
+resvg = "0.51"
+tiny-skia = "0.12"
+# 2D 悬浮窗渲染 SVG <text> 用的系统字体库（fs feature，wasm32 可编译）
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs"] }
+# 可视化悬浮组件（2D 悬浮窗等）用 egui 布局 / 绘制；纯 UI 库，不含窗口系统集成，WASM 兼容
+egui = "0.38"
+# M5：gif 编码（纯 Rust，无外部命令依赖）
+gif = "0.14"
+# M5：mp4 编码（纯 Rust，无 ffmpeg 依赖）：I420 帧 → H.264 Annex-B → MP4 封装
+rusty_h264-encoder = "0.19"
+rusty_h264-common = "0.19"
+mp4e = "1.0"
+# M6 时本 crate 需可编译 wasm32，届时评估 wgpu feature 裁剪

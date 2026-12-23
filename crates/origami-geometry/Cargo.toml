@@ -1,0 +1,9 @@
+[package]
+name = "origami-geometry"
+description = "共享渲染几何生成：FoldState → GPU 顶点数据（纸面/折痕/装饰/铰链/网格），纯 Rust、无 GPU 依赖，供 origami-render 与 origami-wasm 共用"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+origami-core = { path = "../origami-core" }

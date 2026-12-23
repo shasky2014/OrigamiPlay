@@ -1,0 +1,8 @@
+[package]
+name = "origami-core"
+description = "折纸折叠求解内核：折角求解 / 折叠状态 / state_at(p) 纯函数 / 逐步可逆（契约 03 §3.2）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/origami-core",
+    "crates/origami-svg",
+    "crates/origami-geometry",
+    "crates/origami-render",
+    "crates/origami-app",
+    "wasm",
+]
+
+[workspace.package]
+version = "2026.12.22"
+edition = "2021"
+license = "MIT"

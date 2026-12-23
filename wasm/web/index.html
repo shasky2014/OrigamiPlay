@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Origami WASM 示例 / 对外 API</title>
+    <style>
+      body {
+        margin: 20px;
+        font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+        color: #222;
+        background: #f7f7f8;
+      }
+      h1 { font-size: 20px; margin: 0 0 4px; }
+      .hint { font-size: 13px; color: #666; margin: 0 0 12px; }
+      .layout { display: flex; gap: 20px; align-items: flex-start; flex-wrap: wrap; }
+      .stage-col { flex: 0 0 auto; }
+      .info-col { flex: 1 1 320px; min-width: 300px; }
+      .controls { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
+      .controls label { font-size: 13px; }
+      .controls button {
+        font: inherit; font-size: 13px; padding: 4px 10px; cursor: pointer;
+        border: 1px solid #c8c8d0; border-radius: 4px; background: #fff;
+      }
+      .controls button:hover { background: #eef0f6; }
+      .controls button:disabled { opacity: 0.5; cursor: default; }
+      .controls input[type="number"], .controls select {
+        font: inherit; font-size: 13px; padding: 3px 6px;
+        border: 1px solid #c8c8d0; border-radius: 4px; background: #fff;
+      }
+      canvas { background: #f5f5f7; border: 1px solid #ccc; display: block; cursor: grab; }
+      canvas:active { cursor: grabbing; }
+      .card {
+        background: #fff; border: 1px solid #e2e2e6; border-radius: 6px;
+        padding: 10px 12px; margin-bottom: 10px; font-size: 13px;
+      }
+      .card h2 { font-size: 14px; margin: 0 0 8px; color: #444; }
+      .api-list { margin: 0; padding-left: 18px; line-height: 1.7; }
+      .api-list code { background: #f0f0f3; padding: 1px 4px; border-radius: 3px; }
+      pre { margin: 6px 0 0; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+      #status { font-size: 13px; color: #555; white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <h1>Origami WASM 示例 / 对外 API</h1>
+    <p class="hint">3D 渲染由 <strong>Rust/WASM 直接完成</strong>（<code>WebStage</code> 复用桌面 <code>origami_render::Stage</code>，wgpu 走浏览器 WebGPU，surface 取自 DOM <code>&lt;canvas&gt;</code>，不依赖窗口系统，页面无 WebGL 代码），与桌面 app 同一套 WGSL 着色器与几何。需支持 WebGPU 的浏览器（Chrome/Edge 113+、Safari 26+、Firefox 141+，localhost/HTTPS）。默认载入 cube_01.svg，也可导入自己的 SVG。鼠标拖拽旋转、滚轮缩放。</p>
+
+    <div class="layout">
+      <div class="stage-col">
+        <div class="controls">
+          <input type="file" id="file" accept=".svg" />
+          <button id="prev" title="上一步">⏮ 上一步</button>
+          <button id="next" title="下一步">下一步 ⏭</button>
+          <button id="play">▶ 播放</button>
+          <button id="reset">↺ 复位</button>
+        </div>
+        <div class="controls">
+          <label>进度 <input type="range" id="progress" min="0" max="1" step="0.01" value="0" style="width:260px" /></label>
+          <span id="progress-label">0.00 / 0</span>
+          <label><input type="checkbox" id="show-creases" checked /> 折痕线</label>
+        </div>
+        <div class="controls">
+          <label>动画时长（秒/步） <input type="number" id="step-duration" min="0.05" max="10" step="0.05" value="1.0" style="width:70px" /></label>
+          <label>固定底面 <select id="base-face"><option value="">自动</option></select></label>
+          <label>缩放 <span id="zoom-label">1.00×</span></label>
+          <button id="reset-camera">相机朝向复位</button>
+        </div>
+        <div class="controls">
+          <label>纸张正面 <input type="color" id="paper-front" value="#f5f2ed" /></label>
+          <label>纸张背面 <input type="color" id="paper-back" value="#d1d6e0" /></label>
+          <label>纸厚（%） <input type="number" id="paper-thickness" min="0" max="10" step="0.5" value="0" style="width:60px" /></label>
+          <label>水平面高度 <input type="number" id="grid-height" min="-12" max="12" step="0.5" value="-4" style="width:60px" /></label>
+        </div>
+        <div class="controls">
+          <button id="export-gif">导出 GIF</button>
+          <button id="export-video">导出视频</button>
+          <span id="export-status" style="font-size:12px;color:#666"></span>
+        </div>
+        <canvas id="stage" width="800" height="600" style="width:800px;height:600px"></canvas>
+        <pre id="status">正在加载 WASM…</pre>
+      </div>
+
+      <div class="info-col">
+        <div class="card">
+          <h2>Web 应用层 API（player.js → OrigamiPlayer）</h2>
+          <ul class="api-list">
+            <li><code>OrigamiPlayer.create(canvas)</code> → 加载 WASM 并创建实例</li>
+            <li><code>loadSvg(text, label)</code> / <code>getState()</code> / <code>getRenderMesh(p)</code> / <code>getScene(p)</code> / <code>getFoldState(p)</code></li>
+            <li><code>prevStep()</code> / <code>nextStep()</code> / <code>play()</code> / <code>pause()</code> / <code>togglePlay()</code> / <code>reset()</code> / <code>seek(p)</code></li>
+            <li><code>setStepDuration(sec)</code> → 动画时长（0.05~10 秒/步）</li>
+            <li><code>listFaces()</code> / <code>setBaseFace(id|null)</code> → 手动选择底面</li>
+            <li><code>setPaperColors(front,back)</code> / <code>setThickness(percent)</code> / <code>setGridHeight(z)</code>（水平面高度 -12~12）/ <code>setShowCreases(bool)</code> / <code>setZoom(level)</code> / <code>resetCamera()</code> / <code>onChange(fn)</code></li>
+            <li><code>exportGif(opts)</code> / <code>exportVideo(opts)</code> / <code>exportAnimation(format, opts)</code> → Blob</li>
+            <li><code>webStage</code>：Rust WebGPU 舞台；<code>webgpu_supported()</code> / <code>stage_info()</code></li>
+          </ul>
+        </div>
+        <div class="card">
+          <h2>WASM 库底层 API（pkg，7 个纯函数 + WebGPU 舞台）</h2>
+          <ul class="api-list">
+            <li><code>parse_svg(svg)</code> → handle + pattern + visual + warnings</li>
+            <li><code>parse_steps(text)</code> → steps + warnings</li>
+            <li><code>state_at(handle,p,thickness,baseFace)</code> → FoldState</li>
+            <li><code>build_scene(handle,p,thickness,baseFace)</code> → 3D 几何摘要</li>
+            <li><code>build_render_mesh(handle,p,thickness,baseFace,front,back,opacity)</code> → 桌面舞台同款 GPU 顶点缓冲</li>
+            <li><code>validate(handle)</code> → ValidationReport（Maekawa / Kawasaki）</li>
+            <li><code>default_base_face(handle)</code> → 固定底面 id</li>
+            <li><code>WebStage.new(canvas)</code> → WebGPU 舞台（<code>render_frame</code> / <code>render_frame_rgba</code> / <code>orbit</code> / <code>zoom</code> / <code>set_zoom_level</code> / <code>reset_camera_keep_zoom</code> / <code>resize</code> / <code>grid_height</code> / <code>set_grid_height</code>）</li>
+            <li><code>webgpu_supported()</code> / <code>stage_info()</code> → 能力探测与舞台信息</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h2>parse_svg（解析结果）</h2>
+          <pre id="parse-info">—</pre>
+        </div>
+        <div class="card">
+          <h2>validate（合法性校验）</h2>
+          <pre id="validate-info">—</pre>
+        </div>
+        <div class="card">
+          <h2>state_at（当前折叠状态）</h2>
+          <pre id="state-info">—</pre>
+        </div>
+        <div class="card">
+          <h2>default_base_face / parse_steps</h2>
+          <pre id="misc-info">—</pre>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

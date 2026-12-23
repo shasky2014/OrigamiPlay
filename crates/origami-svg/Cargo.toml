@@ -1,0 +1,11 @@
+[package]
+name = "origami-svg"
+description = "SVG 折痕图解析：SVG → 折纸结构 + steps + 面片纹理切分（契约 03 §3.1）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+origami-core = { path = "../origami-core" }
+# 纯 Rust XML 解析，WASM 兼容（契约 04 §5.2 / M6 目标）
+quick-xml = "0.38"

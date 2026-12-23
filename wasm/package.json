@@ -1,0 +1,24 @@
+{
+  "name": "@origami/core-wasm",
+  "version": "0.1.0",
+  "description": "SVG 折纸 3D 折叠求解与渲染几何（WASM，纯 Rust 内核）",
+  "license": "MIT",
+  "main": "pkg/origami_wasm.js",
+  "module": "pkg/origami_wasm.js",
+  "types": "pkg/origami_wasm.d.ts",
+  "files": [
+    "pkg"
+  ],
+  "scripts": {
+    "build": "wasm-pack build --target web --out-dir pkg",
+    "build:node": "wasm-pack build --target nodejs --out-dir pkg-node",
+    "pack": "npm pack",
+    "serve": "npx --yes http-server web -p 8083 -c-1 -o"
+  },
+  "keywords": [
+    "origami",
+    "wasm",
+    "3d",
+    "svg"
+  ]
+}

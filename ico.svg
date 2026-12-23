@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="24 24 464 464">
+  <title>折纸演示项目图标</title>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#16243F"/>
+      <stop offset="1" stop-color="#0E1729"/>
+    </linearGradient>
+
+    <linearGradient id="paperTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFF8E8"/>
+      <stop offset="1" stop-color="#F2E6CC"/>
+    </linearGradient>
+
+    <linearGradient id="paperBottom" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F6B26B"/>
+      <stop offset="1" stop-color="#E76F51"/>
+    </linearGradient>
+
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14"
+                    flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <!-- 圆角背景 -->
+  <rect x="24" y="24" width="464" height="464" rx="104" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="104"
+        fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="4"/>
+
+  <!-- 折纸播放三角 -->
+  <g filter="url(#shadow)">
+    <!-- 上折面 -->
+    <path d="M168 132 L374 256 L252 256 Z" fill="url(#paperTop)"/>
+    <!-- 下折面 -->
+    <path d="M168 380 L374 256 L252 256 Z" fill="url(#paperBottom)"/>
+    <!-- 左折面 -->
+    <path d="M168 132 L168 380 L252 256 Z" fill="#E76F51"/>
+  </g>
+
+  <!-- 折痕 -->
+  <path d="M168 132 L252 256 L168 380 M252 256 L374 256"
+        fill="none"
+        stroke="#1D3557"
+        stroke-opacity="0.22"
+        stroke-width="6"
+        stroke-linejoin="round"
+        stroke-linecap="round"/>
+
+  <!-- 高光边 -->
+  <path d="M168 132 L374 256"
+        fill="none"
+        stroke="#FFFFFF"
+        stroke-opacity="0.35"
+        stroke-width="3"
+        stroke-linecap="round"/>
+</svg>

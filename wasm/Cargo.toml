@@ -1,0 +1,26 @@
+[package]
+name = "origami-wasm"
+description = "WASM 打包层：把 origami-core / origami-svg 的纯 Rust API 暴露给 Web（M6，契约 03 §3.5）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+origami-core = { path = "../crates/origami-core" }
+origami-svg = { path = "../crates/origami-svg" }
+origami-geometry = { path = "../crates/origami-geometry" }
+# 浏览器 3D 渲染：直接复用桌面 wgpu 舞台（wgpu 在 wasm32 走 WebGPU 后端，
+# 仅用 DOM <canvas> 创建 surface，不依赖窗口系统 / winit）。
+origami-render = { path = "../crates/origami-render" }
+wgpu = "30"
+# WASM 互操作：wasm-bindgen + 异步桥接（request_adapter/device、map_async）+ DOM canvas。
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
+# 纯 Rust：结构序列化为 JS 可解析的 JSON；异步读回帧像素的 oneshot 通道。
+serde_json = "1"
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
