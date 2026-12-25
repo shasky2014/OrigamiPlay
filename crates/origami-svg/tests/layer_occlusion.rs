@@ -58,3 +58,27 @@ fn cube_step_two_orders_all_three_coincident_triangles() {
         state.face_orders
     );
 }
+
+#[test]
+fn cube_step_four_orders_the_overlapping_left_flap_from_history() {
+    let (cp, _) = origami_svg::parse_svg(include_bytes!("../../../demos/cube_01.svg"))
+        .expect("cube_01.svg should parse")
+        .value;
+    let state = state_at(
+        &cp,
+        SolveParams {
+            p: 4.0,
+            thickness: 0.0,
+            base_face: Some(31),
+        },
+    );
+    let first = transformed_vertices(&cp, &state, 0);
+    let second = transformed_vertices(&cp, &state, 1);
+    assert!(same_triangle(first, second));
+
+    assert!(
+        state.face_orders[&1] > state.face_orders[&0],
+        "step 4's coincident left flap should follow its historical stack order: {:?}",
+        state.face_orders
+    );
+}

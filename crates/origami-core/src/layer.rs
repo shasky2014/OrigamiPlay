@@ -9,22 +9,25 @@
 //! 确定的上下偏序，**分层**拓扑排序得到层叠序：无上下约束的共面面片共享同一序，
 //! 避免把完整平面拆成多个深度层。
 //!
-//! 完全重合的三角面可能来自不同折叠路径，DAG 的拓扑层数不能决定它们的相对位置；
-//! 对这类面片，利用此前尚未重合时沿共同法向的间距恢复局部层序。
+//! 共面且相互覆盖的三角面可能来自不同折叠路径，FK 树的折痕约束不能决定它们的
+//! 局部顺序；利用此前尚未重合时交叠区域的相对高度恢复层序。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::fk::CreaseEdgeConstraint;
 use crate::types::{CreasePattern, FaceLayer, Mat4, Vec3};
 
 /// 折角接近 0 时视为未折，不产生层叠约束（度）。
 const ANGLE_EPS: f32 = 1e-3;
+const COPLANAR_DISTANCE_EPS: f32 = 1e-2;
+const OVERLAP_AREA_EPS: f32 = 1e-2;
+const HISTORY_SEPARATION_EPS: f32 = 1e-2;
 
 /// 由 FK 遍历定向的折痕邻接边与折角求层叠顺序（算法 5）。
 ///
 /// `edges` 为 [`crate::fk::fk_propagate_with_edges`] 返回的全部折痕邻接边，`crease_angles`
 /// 为带符号折角（度，正谷负山）。`history_transforms` 为此前状态的面片变换，最近状态
-/// 在前，仅用于当前完全重合的三角面。返回 `FaceLayer{ orders, conflicts }`：
+/// 在前，用于当前共面且相互覆盖的三角面。返回 `FaceLayer{ orders, conflicts }`：
 /// `orders[face]` 越大越靠上；`conflicts` 为拓扑排序检出的环上的面片对（仅提示，
 /// 不阻断渲染）。非树折痕约束可能构成环，保留环检测并将被环阻塞的面片放在末层。
 pub(crate) fn solve_layers(
@@ -48,9 +51,19 @@ pub(crate) fn solve_layers(
     let index: HashMap<i32, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     let mut indegree = vec![0usize; n];
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let overlap_constraints = historical_overlap_constraints(cp, transforms, history_transforms);
+    let overlap_pairs: HashSet<(i32, i32)> = overlap_constraints
+        .iter()
+        .map(|&(lower, upper)| ordered_pair(lower, upper))
+        .collect();
+    let mut graph_edges = HashSet::new();
 
     // 有向边 u → v 表示「u 在下、v 在上」（v 应盖住 u）。
     for &(parent, child, crease_id) in edges {
+        // 对当前有面积重叠的面，历史姿态比局部折角符号更能确定该区域的层序。
+        if overlap_pairs.contains(&ordered_pair(parent, child)) {
+            continue;
+        }
         let angle = crease_angles.get(&crease_id).copied().unwrap_or(0.0);
         if angle.abs() <= ANGLE_EPS {
             continue;
@@ -67,9 +80,19 @@ pub(crate) fn solve_layers(
             (child, parent) // 山折：父面片盖在子面片之上
         };
         if let (Some(&u), Some(&v)) = (index.get(&low), index.get(&high)) {
-            adj[u].push(v);
-            indegree[v] += 1;
+            graph_edges.insert((u, v));
         }
+    }
+    for (lower, upper) in overlap_constraints {
+        if let (Some(&u), Some(&v)) = (index.get(&lower), index.get(&upper)) {
+            graph_edges.insert((u, v));
+        }
+    }
+    let mut graph_edges: Vec<_> = graph_edges.into_iter().collect();
+    graph_edges.sort_unstable();
+    for (u, v) in graph_edges {
+        adj[u].push(v);
+        indegree[v] += 1;
     }
 
     // 分层 Kahn 拓扑排序（波次）：同一波次中所有入度为 0 的面片彼此无上下约束，
@@ -113,15 +136,6 @@ pub(crate) fn solve_layers(
         }
     }
 
-    resolve_coincident_triangle_orders(
-        cp,
-        transforms,
-        history_transforms,
-        &ids,
-        &index,
-        &mut ranks,
-    );
-
     let orders: HashMap<i32, i32> = ids
         .iter()
         .enumerate()
@@ -130,12 +144,9 @@ pub(crate) fn solve_layers(
     FaceLayer { orders, conflicts }
 }
 
-/// Whether the current pose contains a pair of geometrically coincident triangles.
-pub(crate) fn has_coincident_triangles(
-    cp: &CreasePattern,
-    transforms: &HashMap<i32, Mat4>,
-) -> bool {
-    let points: Vec<_> = cp
+/// Whether the current pose contains coplanar triangles with overlapping area.
+pub(crate) fn has_coplanar_overlaps(cp: &CreasePattern, transforms: &HashMap<i32, Mat4>) -> bool {
+    let triangles: Vec<_> = cp
         .faces
         .iter()
         .filter_map(|face| {
@@ -144,9 +155,9 @@ pub(crate) fn has_coincident_triangles(
                 .map(|&matrix| face.vertices.map(|point| transform_point(matrix, point)))
         })
         .collect();
-    for (i, first) in points.iter().enumerate() {
-        for second in points.iter().skip(i + 1) {
-            if triangles_coincide(*first, *second) {
+    for (i, first) in triangles.iter().enumerate() {
+        for second in triangles.iter().skip(i + 1) {
+            if coplanar_overlap_center(*first, *second).is_some() {
                 return true;
             }
         }
@@ -154,107 +165,69 @@ pub(crate) fn has_coincident_triangles(
     false
 }
 
-/// Resolve exact-overlap groups from the most recent earlier pose where their layers separate.
-fn resolve_coincident_triangle_orders(
+/// Add local ordering constraints for every coplanar overlap separated in a prior pose.
+fn historical_overlap_constraints(
     cp: &CreasePattern,
     transforms: &HashMap<i32, Mat4>,
     history_transforms: &[HashMap<i32, Mat4>],
-    ids: &[i32],
-    index: &HashMap<i32, usize>,
-    ranks: &mut [i32],
-) {
-    let current_points: HashMap<i32, [Vec3; 3]> = ids
-        .iter()
-        .filter_map(|&id| transformed_face_vertices(cp, transforms, id).map(|points| (id, points)))
-        .collect();
-    let faces: HashMap<i32, &crate::types::Face> =
-        cp.faces.iter().map(|face| (face.id, face)).collect();
-    let mut assigned = vec![false; ids.len()];
-    for (i, &first) in ids.iter().enumerate() {
-        if assigned[i] {
+) -> Vec<(i32, i32)> {
+    let mut constraints = Vec::new();
+    for (i, first) in cp.faces.iter().enumerate() {
+        let Some(first_transform) = transforms.get(&first.id).copied() else {
             continue;
-        }
-        assigned[i] = true;
-        let mut group = vec![first];
-        for (j, &second) in ids.iter().enumerate().skip(i + 1) {
-            let (Some(first_points), Some(second_points)) =
-                (current_points.get(&first), current_points.get(&second))
+        };
+        let first_points = first
+            .vertices
+            .map(|point| transform_point(first_transform, point));
+        for second in cp.faces.iter().skip(i + 1) {
+            let Some(second_transform) = transforms.get(&second.id).copied() else {
+                continue;
+            };
+            let second_points = second
+                .vertices
+                .map(|point| transform_point(second_transform, point));
+            let Some((overlap_center, dropped_axis, normal)) =
+                coplanar_overlap_center(first_points, second_points)
             else {
                 continue;
             };
-            if triangles_coincide(*first_points, *second_points) {
-                assigned[j] = true;
-                group.push(second);
-            }
-        }
-        if group.len() < 2 {
-            continue;
-        }
-
-        let Some(reference) = transformed_face_vertices(cp, transforms, first) else {
-            continue;
-        };
-        let Some(normal) = canonical_triangle_normal(reference) else {
-            continue;
-        };
-
-        let mut separated = None;
-        let mut separated_pairs = 0;
-        for history in history_transforms {
-            let Some(depths) = group
-                .iter()
-                .map(|&face_id| {
-                    let face = faces.get(&face_id)?;
-                    let current = *transforms.get(&face_id)?;
-                    historical_normal_offset(face, current, history, reference, normal)
-                        .map(|depth| (face_id, depth))
-                })
-                .collect::<Option<Vec<_>>>()
-            else {
+            let Some(first_weights) = barycentric_2d(
+                overlap_center,
+                first_points.map(|point| project_point(point, dropped_axis)),
+            ) else {
                 continue;
             };
-            let pairs = separated_pair_count(&depths);
-            if pairs > separated_pairs {
-                separated = Some(depths);
-                separated_pairs = pairs;
-            }
-            if pairs == group.len() * (group.len() - 1) / 2 {
-                break;
-            }
-        }
-        let Some(mut depths) = separated else {
-            continue;
-        };
+            let Some(second_weights) = barycentric_2d(
+                overlap_center,
+                second_points.map(|point| project_point(point, dropped_axis)),
+            ) else {
+                continue;
+            };
 
-        depths.sort_by(|(_, depth_a), (_, depth_b)| depth_a.total_cmp(depth_b));
-        let mut start = 0;
-        while start < depths.len() {
-            let mut end = start + 1;
-            while end < depths.len() && (depths[end].1 - depths[start].1).abs() <= ANGLE_EPS {
-                end += 1;
+            for history in history_transforms {
+                let (Some(first_history), Some(second_history)) = (
+                    history.get(&first.id).copied(),
+                    history.get(&second.id).copied(),
+                ) else {
+                    continue;
+                };
+                let first_material_point =
+                    transform_point(first_history, interpolate(first.vertices, first_weights));
+                let second_material_point =
+                    transform_point(second_history, interpolate(second.vertices, second_weights));
+                let separation = dot(sub(first_material_point, second_material_point), normal);
+                if separation.abs() > HISTORY_SEPARATION_EPS {
+                    constraints.push(if separation > 0.0 {
+                        (second.id, first.id)
+                    } else {
+                        (first.id, second.id)
+                    });
+                    break;
+                }
             }
-            depths[start..end].sort_by(|(id_a, _), (id_b, _)| {
-                ranks[index[id_a]]
-                    .cmp(&ranks[index[id_b]])
-                    .then_with(|| id_a.cmp(id_b))
-            });
-            start = end;
-        }
-        let base_rank = group.iter().map(|id| ranks[index[id]]).min().unwrap_or(0);
-        for (offset, (face_id, _)) in depths.iter().enumerate() {
-            ranks[index[face_id]] = base_rank + offset as i32;
         }
     }
-}
-
-fn transformed_face_vertices(
-    cp: &CreasePattern,
-    transforms: &HashMap<i32, Mat4>,
-    face_id: i32,
-) -> Option<[Vec3; 3]> {
-    let face = cp.faces.iter().find(|face| face.id == face_id)?;
-    let transform = *transforms.get(&face_id)?;
-    Some(face.vertices.map(|point| transform_point(transform, point)))
+    constraints
 }
 
 fn canonical_triangle_normal(points: [Vec3; 3]) -> Option<Vec3> {
@@ -298,36 +271,179 @@ fn canonical_triangle_normal(points: [Vec3; 3]) -> Option<Vec3> {
     Some(normal)
 }
 
-fn historical_normal_offset(
-    face: &crate::types::Face,
-    current: Mat4,
-    history: &HashMap<i32, Mat4>,
-    reference: [Vec3; 3],
-    normal: Vec3,
-) -> Option<f32> {
-    let history_transform = *history.get(&face.id)?;
-    let mut total = 0.0;
-    for point in face.vertices {
-        let current_point = transform_point(current, point);
-        let reference_index = reference
+fn coplanar_overlap_center(first: [Vec3; 3], second: [Vec3; 3]) -> Option<([f32; 2], usize, Vec3)> {
+    let normal = canonical_triangle_normal(first)?;
+    let second_normal = canonical_triangle_normal(second)?;
+    let alignment = dot(normal, second_normal).abs();
+    if 1.0 - alignment > 1e-6
+        || second
             .iter()
-            .position(|&target| points_near(current_point, target))?;
-        let historical_point = transform_point(history_transform, point);
-        total += (historical_point.x - reference[reference_index].x) * normal.x
-            + (historical_point.y - reference[reference_index].y) * normal.y
-            + (historical_point.z - reference[reference_index].z) * normal.z;
+            .any(|&point| dot(sub(point, first[0]), normal).abs() > COPLANAR_DISTANCE_EPS)
+    {
+        return None;
     }
-    Some(total / 3.0)
+
+    let dropped_axis = if normal.x.abs() >= normal.y.abs() && normal.x.abs() >= normal.z.abs() {
+        0
+    } else if normal.y.abs() >= normal.z.abs() {
+        1
+    } else {
+        2
+    };
+    let first_2d = first.map(|point| project_point(point, dropped_axis));
+    let second_2d = second.map(|point| project_point(point, dropped_axis));
+    let intersection = intersect_triangles_2d(first_2d, second_2d);
+    (polygon_area(&intersection).abs() > OVERLAP_AREA_EPS)
+        .then(|| (polygon_centroid(&intersection), dropped_axis, normal))
 }
 
-fn separated_pair_count(depths: &[(i32, f32)]) -> usize {
-    (0..depths.len())
+fn intersect_triangles_2d(subject: [[f32; 2]; 3], clip: [[f32; 2]; 3]) -> Vec<[f32; 2]> {
+    let orientation = polygon_area(&clip).signum();
+    let mut polygon = subject.to_vec();
+    for i in 0..3 {
+        let edge_start = clip[i];
+        let edge_end = clip[(i + 1) % 3];
+        let input = std::mem::take(&mut polygon);
+        if input.is_empty() {
+            break;
+        }
+        let mut previous = *input.last().unwrap();
+        let mut previous_distance =
+            oriented_edge_distance(edge_start, edge_end, previous, orientation);
+        for current in input {
+            let current_distance =
+                oriented_edge_distance(edge_start, edge_end, current, orientation);
+            if current_distance >= -COPLANAR_DISTANCE_EPS {
+                if previous_distance < -COPLANAR_DISTANCE_EPS {
+                    polygon.push(line_intersection(
+                        previous,
+                        current,
+                        previous_distance,
+                        current_distance,
+                    ));
+                }
+                polygon.push(current);
+            } else if previous_distance >= -COPLANAR_DISTANCE_EPS {
+                polygon.push(line_intersection(
+                    previous,
+                    current,
+                    previous_distance,
+                    current_distance,
+                ));
+            }
+            previous = current;
+            previous_distance = current_distance;
+        }
+    }
+    polygon
+}
+
+fn oriented_edge_distance(
+    start: [f32; 2],
+    end: [f32; 2],
+    point: [f32; 2],
+    orientation: f32,
+) -> f32 {
+    orientation
+        * ((end[0] - start[0]) * (point[1] - start[1])
+            - (end[1] - start[1]) * (point[0] - start[0]))
+}
+
+fn line_intersection(
+    start: [f32; 2],
+    end: [f32; 2],
+    start_distance: f32,
+    end_distance: f32,
+) -> [f32; 2] {
+    let t = (start_distance / (start_distance - end_distance)).clamp(0.0, 1.0);
+    [
+        start[0] + (end[0] - start[0]) * t,
+        start[1] + (end[1] - start[1]) * t,
+    ]
+}
+
+fn polygon_area(polygon: &[[f32; 2]]) -> f32 {
+    if polygon.len() < 3 {
+        return 0.0;
+    }
+    (0..polygon.len())
         .map(|i| {
-            (i + 1..depths.len())
-                .filter(|&j| (depths[i].1 - depths[j].1).abs() > ANGLE_EPS)
-                .count()
+            let a = polygon[i];
+            let b = polygon[(i + 1) % polygon.len()];
+            a[0] * b[1] - b[0] * a[1]
         })
-        .sum()
+        .sum::<f32>()
+        * 0.5
+}
+
+fn polygon_centroid(polygon: &[[f32; 2]]) -> [f32; 2] {
+    let area6 = polygon_area(polygon) * 6.0;
+    if area6.abs() <= f32::EPSILON {
+        let sum = polygon.iter().fold([0.0, 0.0], |sum, point| {
+            [sum[0] + point[0], sum[1] + point[1]]
+        });
+        return [sum[0] / polygon.len() as f32, sum[1] / polygon.len() as f32];
+    }
+    let mut center = [0.0, 0.0];
+    for i in 0..polygon.len() {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % polygon.len()];
+        let cross = a[0] * b[1] - b[0] * a[1];
+        center[0] += (a[0] + b[0]) * cross;
+        center[1] += (a[1] + b[1]) * cross;
+    }
+    [center[0] / area6, center[1] / area6]
+}
+
+fn project_point(point: Vec3, dropped_axis: usize) -> [f32; 2] {
+    match dropped_axis {
+        0 => [point.y, point.z],
+        1 => [point.x, point.z],
+        _ => [point.x, point.y],
+    }
+}
+
+fn barycentric_2d(point: [f32; 2], triangle: [[f32; 2]; 3]) -> Option<[f32; 3]> {
+    let a = triangle[0];
+    let b = triangle[1];
+    let c = triangle[2];
+    let denominator = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+    if denominator.abs() <= f32::EPSILON {
+        return None;
+    }
+    let first =
+        ((b[1] - c[1]) * (point[0] - c[0]) + (c[0] - b[0]) * (point[1] - c[1])) / denominator;
+    let second =
+        ((c[1] - a[1]) * (point[0] - c[0]) + (a[0] - c[0]) * (point[1] - c[1])) / denominator;
+    Some([first, second, 1.0 - first - second])
+}
+
+fn interpolate(points: [Vec3; 3], weights: [f32; 3]) -> Vec3 {
+    Vec3 {
+        x: points[0].x * weights[0] + points[1].x * weights[1] + points[2].x * weights[2],
+        y: points[0].y * weights[0] + points[1].y * weights[1] + points[2].y * weights[2],
+        z: points[0].z * weights[0] + points[1].z * weights[1] + points[2].z * weights[2],
+    }
+}
+
+fn dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.x - b.x,
+        y: a.y - b.y,
+        z: a.z - b.z,
+    }
+}
+
+fn ordered_pair(a: i32, b: i32) -> (i32, i32) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 /// Whether two folded triangles occupy the same 3D triangle (up to vertex order).
@@ -613,6 +729,33 @@ mod tests {
         for id in 0..9 {
             assert!(layer.orders[&id] > layer.orders[&(id + 1)]);
         }
+    }
+
+    #[test]
+    fn historical_order_handles_partial_coplanar_overlap() {
+        let cp = CreasePattern {
+            faces: vec![
+                face(0, (0.0, 0.0), (2.0, 0.0), (0.0, 2.0)),
+                face(1, (0.0, 0.0), (2.0, 0.0), (2.0, 2.0)),
+            ],
+            creases: Vec::new(),
+            cuts: Vec::new(),
+            decorations: Vec::new(),
+            vertex_count: 4,
+            n: 1,
+        };
+        let transforms = identity_transforms(&cp);
+        let mut first_above_second = Mat4::identity();
+        first_above_second.m[2][3] = 1.0;
+        let history = [(0, first_above_second), (1, Mat4::identity())]
+            .into_iter()
+            .collect();
+        let angles = [(0, 90.0)].into_iter().collect();
+        let layer = solve_layers(&cp, &angles, &[(0, 1, 0)], &transforms, &[history]);
+
+        assert!(has_coplanar_overlaps(&cp, &transforms));
+        assert!(layer.orders[&0] > layer.orders[&1]);
+        assert!(layer.conflicts.is_empty());
     }
 
     #[test]

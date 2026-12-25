@@ -24,7 +24,7 @@ pub fn state_at(cp: &CreasePattern, params: SolveParams) -> FoldState {
     // 阶段 D：FK 传播（算法 4）→ 每个面片的世界变换与全部折痕邻接边；`base_face` 为固定底面时以它为根。
     let (face_transforms, crease_edges) =
         crate::fk::fk_propagate_with_edges(cp, &crease_angles, params.thickness, params.base_face);
-    let layer_history = if crate::layer::has_coincident_triangles(cp, &face_transforms) {
+    let layer_history = if crate::layer::has_coplanar_overlaps(cp, &face_transforms) {
         layer_history_transforms(cp, p, params.thickness, params.base_face)
     } else {
         Vec::new()
@@ -94,7 +94,7 @@ fn crease_angles_at(cp: &CreasePattern, k: i32, u: f32, n: i32) -> HashMap<i32, 
     crease_angles
 }
 
-/// Earlier fold poses used to recover local stack order when several faces coincide exactly.
+/// Earlier fold poses used to recover local stack order where folded faces overlap.
 fn layer_history_transforms(
     cp: &CreasePattern,
     p: f32,
