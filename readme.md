@@ -109,6 +109,3 @@ cd wasm
 - hy4flash
 - qwen4-35b-a3b-ud-q4-k-lx
 
-## 许可证
-
-MIT
