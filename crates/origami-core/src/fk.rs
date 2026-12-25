@@ -9,7 +9,7 @@
 //! offset：铰链轴沿父面片展开法向（局部 +z）按折角方向偏移 `±t/2`，使折叠后的
 //! 两层纸外表面相切而不是互相穿透；`t = 0` 走零厚度分支。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::types::{Crease, CreasePattern, Face, Mat4, Vec3};
 
@@ -73,9 +73,9 @@ fn build_adjacency(
     adj
 }
 
-/// FK 传播树上的父子折痕边：`(parent_face, child_face, crease_id)`。
-/// 层叠排序（算法 5）据此判断相邻面片谁压在谁之上。
-pub(crate) type ParentEdge = (i32, i32, i32);
+/// 面片间折痕层叠约束：`(first_face, second_face, crease_id)`。
+/// 方向按 FK 遍历深度确定，也包含未被传播树选中的非树折痕邻接。
+pub(crate) type CreaseEdgeConstraint = (i32, i32, i32);
 
 /// 从折痕图与折角求每个面片的世界变换（未访问 / 无面片时返回空表）。
 ///
@@ -92,17 +92,16 @@ pub(crate) fn fk_propagate(
     fk_propagate_with_edges(cp, crease_angles, thickness, base_face).0
 }
 
-/// 同 [`fk_propagate`]，额外返回传播树上的父子折痕边供层叠排序使用。
+/// 同 [`fk_propagate`]，额外返回所有折痕邻接边供层叠排序使用。
 pub(crate) fn fk_propagate_with_edges(
     cp: &CreasePattern,
     crease_angles: &HashMap<i32, f32>,
     thickness: f32,
     base_face: Option<i32>,
-) -> (HashMap<i32, Mat4>, Vec<ParentEdge>) {
+) -> (HashMap<i32, Mat4>, Vec<CreaseEdgeConstraint>) {
     let mut transforms: HashMap<i32, Mat4> = HashMap::new();
-    let mut edges: Vec<ParentEdge> = Vec::new();
     if cp.faces.is_empty() {
-        return (transforms, edges);
+        return (transforms, Vec::new());
     }
 
     let edge_faces = build_edge_faces(cp);
@@ -139,8 +138,6 @@ pub(crate) fn fk_propagate_with_edges(
                         let angle = crease_angles[&crease_id];
                         match cp.creases.iter().find(|c| c.id == crease_id) {
                             Some(c) => {
-                                // 折角非零的父子折痕边：记录供层叠排序（谷折子在上、山折子在下）。
-                                edges.push((a, edge.to, crease_id));
                                 let axis = normalize(Vec3 {
                                     x: c.b.x - c.a.x,
                                     y: c.b.y - c.a.y,
@@ -193,7 +190,65 @@ pub(crate) fn fk_propagate_with_edges(
         }
     }
 
+    let edges = crease_adjacency_constraints(&adj, &face_ids, seed);
     (transforms, edges)
+}
+
+/// Orient every crease adjacency consistently with FK's breadth-first traversal.
+fn crease_adjacency_constraints(
+    adj: &HashMap<i32, Vec<Adj>>,
+    face_ids: &[i32],
+    seed: i32,
+) -> Vec<CreaseEdgeConstraint> {
+    let mut depths = HashMap::new();
+    let mut edge_set = HashSet::new();
+    let mut queue = VecDeque::new();
+    depths.insert(seed, 0usize);
+    queue.push_back(seed);
+    let mut cursor = 0;
+
+    loop {
+        while let Some(face) = queue.pop_front() {
+            let Some(neighbors) = adj.get(&face) else {
+                continue;
+            };
+            for edge in neighbors {
+                if !depths.contains_key(&edge.to) {
+                    depths.insert(edge.to, depths[&face] + 1);
+                    queue.push_back(edge.to);
+                }
+                if let Some((crease_id, _)) = edge.crease {
+                    let (first, second) = if depths[&face] < depths[&edge.to]
+                        || (depths[&face] == depths[&edge.to] && face < edge.to)
+                    {
+                        (face, edge.to)
+                    } else {
+                        (edge.to, face)
+                    };
+                    edge_set.insert((first, second, crease_id));
+                }
+            }
+        }
+
+        let mut next_root = None;
+        while cursor < face_ids.len() {
+            let id = face_ids[cursor];
+            cursor += 1;
+            if !depths.contains_key(&id) {
+                next_root = Some(id);
+                break;
+            }
+        }
+        let Some(root) = next_root else {
+            break;
+        };
+        depths.insert(root, 0usize);
+        queue.push_back(root);
+    }
+
+    let mut edges: Vec<CreaseEdgeConstraint> = edge_set.into_iter().collect();
+    edges.sort_unstable();
+    edges
 }
 
 /// 计算终态下最适合作为固定底面的面片 id（自动固定底）。
@@ -651,6 +706,36 @@ mod tests {
         assert_eq!(transforms.len(), 2);
         assert_eq!(transforms[&0], Mat4::identity());
         assert_eq!(transforms[&1], Mat4::identity());
+    }
+
+    #[test]
+    fn crease_edges_include_non_tree_adjacencies() {
+        // 四个三角面片围绕中心形成闭环；FK 传播树只能选三条径向折痕，
+        // 层叠排序还必须收到闭环中的第四条非树折痕。
+        let cp = CreasePattern {
+            faces: vec![
+                face(0, (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)),
+                face(1, (0.0, 0.0), (0.0, 1.0), (-1.0, 0.0)),
+                face(2, (0.0, 0.0), (-1.0, 0.0), (0.0, -1.0)),
+                face(3, (0.0, 0.0), (0.0, -1.0), (1.0, 0.0)),
+            ],
+            creases: vec![
+                crease(0, (0.0, 0.0), (0.0, 1.0)),
+                crease(1, (0.0, 0.0), (-1.0, 0.0)),
+                crease(2, (0.0, 0.0), (0.0, -1.0)),
+                crease(3, (0.0, 0.0), (1.0, 0.0)),
+            ],
+            cuts: Vec::new(),
+            decorations: Vec::new(),
+            vertex_count: 5,
+            n: 1,
+        };
+        let angles: HashMap<i32, f32> = (0..4).map(|id| (id, 90.0)).collect();
+        let (_, edges) = fk_propagate_with_edges(&cp, &angles, 0.0, None);
+        assert_eq!(edges.len(), 4);
+        let mut crease_ids: Vec<_> = edges.iter().map(|edge| edge.2).collect();
+        crease_ids.sort_unstable();
+        assert_eq!(crease_ids, vec![0, 1, 2, 3]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 层叠排序（算法 5，`doc/05-核心算法设计.md`）。
 //!
-//! 基于 FK 传播树的父子折痕边与折角符号，求每个面片从下到上的绘制 / 遮挡顺序
+//! 基于 FK 遍历定向的全部折痕邻接边与折角符号，求每个面片从下到上的绘制 / 遮挡顺序
 //! （`FaceLayer.orders`，值越大越靠上）。纯 CPU，不读 SVG，不依赖窗口 / GPU。
 //!
 //! 判定依据与 FK 旋转方向严格一致：FK 中 `signed = angle_rad * side_b`，无论
@@ -11,23 +11,22 @@
 
 use std::collections::HashMap;
 
-use crate::fk::ParentEdge;
+use crate::fk::CreaseEdgeConstraint;
 use crate::types::{CreasePattern, FaceLayer};
 
 /// 折角接近 0 时视为未折，不产生层叠约束（度）。
 const ANGLE_EPS: f32 = 1e-3;
 
-/// 由 FK 父子折痕边与折角求层叠顺序（算法 5）。
+/// 由 FK 遍历定向的折痕邻接边与折角求层叠顺序（算法 5）。
 ///
-/// `edges` 为 [`crate::fk::fk_propagate_with_edges`] 返回的父子边，`crease_angles`
+/// `edges` 为 [`crate::fk::fk_propagate_with_edges`] 返回的全部折痕邻接边，`crease_angles`
 /// 为带符号折角（度，正谷负山）。返回 `FaceLayer{ orders, conflicts }`：
 /// `orders[face]` 越大越靠上；`conflicts` 为拓扑排序检出的环上的面片对（仅提示，
-/// 不阻断渲染）。树边本身无环，故常规折叠 `conflicts` 为空；保留环检测以兼容
-/// 后续加入非树折痕约束。
+/// 不阻断渲染）。非树折痕约束可能构成环，保留环检测并将被环阻塞的面片放在末层。
 pub(crate) fn solve_layers(
     cp: &CreasePattern,
     crease_angles: &HashMap<i32, f32>,
-    edges: &[ParentEdge],
+    edges: &[CreaseEdgeConstraint],
 ) -> FaceLayer {
     let mut ids: Vec<i32> = cp.faces.iter().map(|f| f.id).collect();
     ids.sort_unstable();
@@ -130,7 +129,7 @@ mod tests {
     }
 
     /// 一张纸沿 y=0 谷折对折：下半 (face 0) 为根，上半 (face 1) 翻到上面。
-    fn folded_pair(value: f32) -> (CreasePattern, HashMap<i32, f32>, Vec<ParentEdge>) {
+    fn folded_pair(value: f32) -> (CreasePattern, HashMap<i32, f32>, Vec<CreaseEdgeConstraint>) {
         let cp = CreasePattern {
             faces: vec![
                 face(0, (0.0, 0.0), (1.0, 0.0), (0.0, -1.0)),
@@ -219,6 +218,55 @@ mod tests {
         assert_eq!(layer.orders[&1], layer.orders[&2]);
         assert!(layer.orders[&1] > layer.orders[&0]);
         assert_eq!(layer.orders[&1], 1);
+        assert!(layer.conflicts.is_empty());
+    }
+
+    #[test]
+    fn non_tree_crease_constraint_refines_layer_order() {
+        // 四个扇形面片围绕中心形成闭环。FK 树约束为 0 < 1 与 0 < 3 < 2；
+        // 非树山折边 (1, 2) 进一步要求 2 < 1，整体顺序细化为 0 < 3 < 2 < 1。
+        let crease = |id, a: (f32, f32), b: (f32, f32), value: f32| Crease {
+            id,
+            crease_type: if value > 0.0 {
+                CreaseType::Valley
+            } else {
+                CreaseType::Mountain
+            },
+            a: Vec3 { x: a.0, y: a.1, z: 0.0 },
+            b: Vec3 { x: b.0, y: b.1, z: 0.0 },
+            steps: vec![crate::types::Step {
+                step_no: 1,
+                value,
+                angle_deg: value.abs() * 180.0,
+            }],
+        };
+        let cp = CreasePattern {
+            faces: vec![
+                face(0, (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)),
+                face(1, (0.0, 0.0), (0.0, 1.0), (-1.0, 0.0)),
+                face(2, (0.0, 0.0), (-1.0, 0.0), (0.0, -1.0)),
+                face(3, (0.0, 0.0), (0.0, -1.0), (1.0, 0.0)),
+            ],
+            creases: vec![
+                crease(0, (0.0, 0.0), (0.0, 1.0), 0.5),
+                crease(1, (0.0, 0.0), (-1.0, 0.0), -0.5),
+                crease(2, (0.0, 0.0), (0.0, -1.0), 0.5),
+                crease(3, (0.0, 0.0), (1.0, 0.0), 0.5),
+            ],
+            cuts: Vec::new(),
+            decorations: Vec::new(),
+            vertex_count: 5,
+            n: 1,
+        };
+        let angles: HashMap<i32, f32> = [(0, 90.0), (1, -90.0), (2, 90.0), (3, 90.0)]
+            .into_iter()
+            .collect();
+        let (_, edges) =
+            crate::fk::fk_propagate_with_edges(&cp, &angles, 0.0, Some(0));
+        let layer = solve_layers(&cp, &angles, &edges);
+        assert!(layer.orders[&0] < layer.orders[&3]);
+        assert!(layer.orders[&3] < layer.orders[&2]);
+        assert!(layer.orders[&2] < layer.orders[&1]);
         assert!(layer.conflicts.is_empty());
     }
 

@@ -21,11 +21,11 @@ pub fn state_at(cp: &CreasePattern, params: SolveParams) -> FoldState {
     // 阶段 A / B：逐折痕求主动折痕的当前折角（未出现在任何 step 的折痕保持 0）。
     let crease_angles = crease_angles_at(cp, k, u, n);
 
-    // 阶段 D：FK 传播（算法 4）→ 每个面片的世界变换与父子折痕边；`base_face` 为固定底面时以它为根。
-    let (face_transforms, parent_edges) =
+    // 阶段 D：FK 传播（算法 4）→ 每个面片的世界变换与全部折痕邻接边；`base_face` 为固定底面时以它为根。
+    let (face_transforms, crease_edges) =
         crate::fk::fk_propagate_with_edges(cp, &crease_angles, params.thickness, params.base_face);
-    // 层叠排序（算法 5）：按父子折痕折角符号求从下到上的遮挡顺序。
-    let face_layer = crate::layer::solve_layers(cp, &crease_angles, &parent_edges);
+    // 层叠排序（算法 5）：按全部折痕邻接边的折角符号求从下到上的遮挡顺序。
+    let face_layer = crate::layer::solve_layers(cp, &crease_angles, &crease_edges);
     let face_orders = face_layer.orders;
 
     FoldState {
