@@ -25,7 +25,8 @@ pub fn state_at(cp: &CreasePattern, params: SolveParams) -> FoldState {
     let (face_transforms, crease_edges) =
         crate::fk::fk_propagate_with_edges(cp, &crease_angles, params.thickness, params.base_face);
     // 层叠排序（算法 5）：按全部折痕邻接边的折角符号求从下到上的遮挡顺序。
-    let face_layer = crate::layer::solve_layers(cp, &crease_angles, &crease_edges);
+    let face_layer =
+        crate::layer::solve_layers(cp, &crease_angles, &crease_edges, &face_transforms);
     let face_orders = face_layer.orders;
 
     FoldState {

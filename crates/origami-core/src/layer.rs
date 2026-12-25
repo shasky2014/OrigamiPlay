@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use crate::fk::CreaseEdgeConstraint;
-use crate::types::{CreasePattern, FaceLayer};
+use crate::types::{CreasePattern, FaceLayer, Mat4, Vec3};
 
 /// 折角接近 0 时视为未折，不产生层叠约束（度）。
 const ANGLE_EPS: f32 = 1e-3;
@@ -27,6 +27,7 @@ pub(crate) fn solve_layers(
     cp: &CreasePattern,
     crease_angles: &HashMap<i32, f32>,
     edges: &[CreaseEdgeConstraint],
+    transforms: &HashMap<i32, Mat4>,
 ) -> FaceLayer {
     let mut ids: Vec<i32> = cp.faces.iter().map(|f| f.id).collect();
     ids.sort_unstable();
@@ -49,7 +50,13 @@ pub(crate) fn solve_layers(
         if angle.abs() <= ANGLE_EPS {
             continue;
         }
-        let (low, high) = if angle > 0.0 {
+        let collapsed_overlap = (angle.abs() - 180.0).abs() <= ANGLE_EPS
+            && folded_triangles_coincide(cp, transforms, parent, child);
+        let (low, high) = if collapsed_overlap {
+            // 完全折合的零厚度重合面没有真实深度可供 depth buffer 判定；
+            // 保留 FK 父面片在上，避免折入的子三角覆盖其宿主面。
+            (child, parent)
+        } else if angle > 0.0 {
             (parent, child) // 谷折：子面片盖在父面片之上
         } else {
             (child, parent) // 山折：父面片盖在子面片之上
@@ -109,6 +116,52 @@ pub(crate) fn solve_layers(
     FaceLayer { orders, conflicts }
 }
 
+/// Whether two folded triangles occupy the same 3D triangle (up to vertex order).
+fn folded_triangles_coincide(
+    cp: &CreasePattern,
+    transforms: &HashMap<i32, Mat4>,
+    first: i32,
+    second: i32,
+) -> bool {
+    let (Some(a), Some(b)) = (
+        cp.faces.iter().find(|face| face.id == first),
+        cp.faces.iter().find(|face| face.id == second),
+    ) else {
+        return false;
+    };
+    let (Some(&a_transform), Some(&b_transform)) =
+        (transforms.get(&first), transforms.get(&second))
+    else {
+        return false;
+    };
+    let a_points = a.vertices.map(|point| transform_point(a_transform, point));
+    let b_points = b.vertices.map(|point| transform_point(b_transform, point));
+    let mut matched = [false; 3];
+    for point in a_points {
+        let Some(index) = b_points.iter().enumerate().find_map(|(index, other)| {
+            (!matched[index] && points_near(point, *other)).then_some(index)
+        }) else {
+            return false;
+        };
+        matched[index] = true;
+    }
+    true
+}
+
+fn points_near(a: Vec3, b: Vec3) -> bool {
+    (a.x - b.x).abs() <= ANGLE_EPS
+        && (a.y - b.y).abs() <= ANGLE_EPS
+        && (a.z - b.z).abs() <= ANGLE_EPS
+}
+
+fn transform_point(m: Mat4, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m[0][0] * p.x + m.m[0][1] * p.y + m.m[0][2] * p.z + m.m[0][3],
+        y: m.m[1][0] * p.x + m.m[1][1] * p.y + m.m[1][2] * p.z + m.m[1][3],
+        z: m.m[2][0] * p.x + m.m[2][1] * p.y + m.m[2][2] * p.z + m.m[2][3],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +179,13 @@ mod tests {
             crease_ids: Vec::new(),
             decor_ids: Vec::new(),
         }
+    }
+
+    fn identity_transforms(cp: &CreasePattern) -> HashMap<i32, Mat4> {
+        cp.faces
+            .iter()
+            .map(|face| (face.id, Mat4::identity()))
+            .collect()
     }
 
     /// 一张纸沿 y=0 谷折对折：下半 (face 0) 为根，上半 (face 1) 翻到上面。
@@ -159,7 +219,7 @@ mod tests {
     #[test]
     fn valley_fold_puts_child_above_parent() {
         let (cp, angles, edges) = folded_pair(0.5); // 谷折 +90°
-        let layer = solve_layers(&cp, &angles, &edges);
+        let layer = solve_layers(&cp, &angles, &edges, &identity_transforms(&cp));
         assert!(layer.orders[&1] > layer.orders[&0], "谷折子面片应在父面片之上");
         assert!(layer.conflicts.is_empty());
     }
@@ -167,7 +227,7 @@ mod tests {
     #[test]
     fn mountain_fold_puts_parent_above_child() {
         let (cp, angles, edges) = folded_pair(-0.5); // 山折 -90°
-        let layer = solve_layers(&cp, &angles, &edges);
+        let layer = solve_layers(&cp, &angles, &edges, &identity_transforms(&cp));
         assert!(layer.orders[&0] > layer.orders[&1], "山折父面片应在子面片之上");
         assert!(layer.conflicts.is_empty());
     }
@@ -175,7 +235,7 @@ mod tests {
     #[test]
     fn flat_has_no_order_constraint() {
         let (cp, angles, edges) = folded_pair(0.0);
-        let layer = solve_layers(&cp, &angles, &edges);
+        let layer = solve_layers(&cp, &angles, &edges, &identity_transforms(&cp));
         assert_eq!(layer.orders.len(), 2);
         assert_eq!(layer.orders[&0], layer.orders[&1], "平展共面面片应共享同一层叠序");
         assert!(layer.conflicts.is_empty());
@@ -194,7 +254,7 @@ mod tests {
             vertex_count: 0,
             n: 0,
         };
-        let layer = solve_layers(&cp, &HashMap::new(), &[]);
+        let layer = solve_layers(&cp, &HashMap::new(), &[], &identity_transforms(&cp));
         assert_eq!(layer.orders.len(), 8);
         assert!(layer.orders.values().all(|&o| o == 0));
         assert!(layer.conflicts.is_empty());
@@ -214,7 +274,7 @@ mod tests {
         };
         let angles: HashMap<i32, f32> = [(0, 90.0), (1, 90.0)].into_iter().collect();
         let edges = vec![(0, 1, 0), (0, 2, 1)];
-        let layer = solve_layers(&cp, &angles, &edges);
+        let layer = solve_layers(&cp, &angles, &edges, &identity_transforms(&cp));
         assert_eq!(layer.orders[&1], layer.orders[&2]);
         assert!(layer.orders[&1] > layer.orders[&0]);
         assert_eq!(layer.orders[&1], 1);
@@ -261,9 +321,9 @@ mod tests {
         let angles: HashMap<i32, f32> = [(0, 90.0), (1, -90.0), (2, 90.0), (3, 90.0)]
             .into_iter()
             .collect();
-        let (_, edges) =
+        let (transforms, edges) =
             crate::fk::fk_propagate_with_edges(&cp, &angles, 0.0, Some(0));
-        let layer = solve_layers(&cp, &angles, &edges);
+        let layer = solve_layers(&cp, &angles, &edges, &transforms);
         assert!(layer.orders[&0] < layer.orders[&3]);
         assert!(layer.orders[&3] < layer.orders[&2]);
         assert!(layer.orders[&2] < layer.orders[&1]);
