@@ -24,9 +24,19 @@ pub fn state_at(cp: &CreasePattern, params: SolveParams) -> FoldState {
     // 阶段 D：FK 传播（算法 4）→ 每个面片的世界变换与全部折痕邻接边；`base_face` 为固定底面时以它为根。
     let (face_transforms, crease_edges) =
         crate::fk::fk_propagate_with_edges(cp, &crease_angles, params.thickness, params.base_face);
+    let layer_history = if crate::layer::has_coincident_triangles(cp, &face_transforms) {
+        layer_history_transforms(cp, p, params.thickness, params.base_face)
+    } else {
+        Vec::new()
+    };
     // 层叠排序（算法 5）：按全部折痕邻接边的折角符号求从下到上的遮挡顺序。
-    let face_layer =
-        crate::layer::solve_layers(cp, &crease_angles, &crease_edges, &face_transforms);
+    let face_layer = crate::layer::solve_layers(
+        cp,
+        &crease_angles,
+        &crease_edges,
+        &face_transforms,
+        &layer_history,
+    );
     let face_orders = face_layer.orders;
 
     FoldState {
@@ -53,12 +63,7 @@ fn driven_crease_warnings(cp: &CreasePattern) -> Vec<String> {
                 && crease.steps.is_empty()
                 && !constrained.contains(&crease.id)
         })
-        .map(|crease| {
-            format!(
-                "自由折痕 #{} 欠约束：保持 0°（不猜解）",
-                crease.id
-            )
-        })
+        .map(|crease| format!("自由折痕 #{} 欠约束：保持 0°（不猜解）", crease.id))
         .collect()
 }
 
@@ -89,6 +94,38 @@ fn crease_angles_at(cp: &CreasePattern, k: i32, u: f32, n: i32) -> HashMap<i32, 
     crease_angles
 }
 
+/// Earlier fold poses used to recover local stack order when several faces coincide exactly.
+fn layer_history_transforms(
+    cp: &CreasePattern,
+    p: f32,
+    thickness: f32,
+    base_face: Option<i32>,
+) -> Vec<HashMap<i32, crate::types::Mat4>> {
+    const SAMPLE_EPS: f32 = 1e-3;
+
+    let mut sample_points = Vec::new();
+    let immediate = (p - SAMPLE_EPS).max(0.0);
+    if immediate < p {
+        sample_points.push(immediate);
+    }
+    for step in (1..=p.floor() as i32).rev() {
+        let sample = step as f32 - SAMPLE_EPS;
+        if sample >= 0.0 && sample < p && !sample_points.contains(&sample) {
+            sample_points.push(sample);
+        }
+    }
+
+    sample_points
+        .into_iter()
+        .map(|sample_p| {
+            let k = sample_p.floor() as i32;
+            let u = sample_p - k as f32;
+            let crease_angles = crease_angles_at(cp, k, u, cp.n.max(0));
+            crate::fk::fk_propagate(cp, &crease_angles, thickness, base_face)
+        })
+        .collect()
+}
+
 /// 单条折痕的当前折角（度，带符号：正 = 谷折方向、负 = 山折方向）。
 ///
 /// 阶段 A：完整执行前 `k` 步（累积所有 `step_no <= k` 的 `value × 180°`）；
@@ -112,10 +149,7 @@ fn active_crease_angle(crease: &Crease, k: i32, u: f32, n: i32) -> f32 {
 
 /// 取折痕在某步号的 step（`steps` 按步号升序，契约 03 §2.1）。
 fn step_at(crease: &Crease, step_no: i32) -> Option<&Step> {
-    crease
-        .steps
-        .iter()
-        .find(|step| step.step_no == step_no)
+    crease.steps.iter().find(|step| step.step_no == step_no)
 }
 
 /// 带符号目标角（度）＝ `value × 180`（正谷负山，0 不折）。
@@ -157,10 +191,7 @@ mod tests {
     fn pattern_n4() -> CreasePattern {
         CreasePattern {
             faces: Vec::new(),
-            creases: vec![
-                crease(0, &[(1, 0.5), (4, -0.5)]),
-                crease(1, &[]),
-            ],
+            creases: vec![crease(0, &[(1, 0.5), (4, -0.5)]), crease(1, &[])],
             cuts: Vec::new(),
             decorations: Vec::new(),
             vertex_count: 0,
@@ -234,9 +265,21 @@ mod tests {
         let face = |id: i32, a: (f32, f32), b: (f32, f32), c: (f32, f32)| crate::types::Face {
             id,
             vertices: [
-                Vec3 { x: a.0, y: a.1, z: 0.0 },
-                Vec3 { x: b.0, y: b.1, z: 0.0 },
-                Vec3 { x: c.0, y: c.1, z: 0.0 },
+                Vec3 {
+                    x: a.0,
+                    y: a.1,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: b.0,
+                    y: b.1,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: c.0,
+                    y: c.1,
+                    z: 0.0,
+                },
             ],
             crease_ids: Vec::new(),
             decor_ids: Vec::new(),
@@ -249,8 +292,16 @@ mod tests {
             creases: vec![Crease {
                 id: 7,
                 crease_type: CreaseType::Free,
-                a: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                b: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+                a: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                b: Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
                 steps: Vec::new(),
             }],
             cuts: Vec::new(),
@@ -278,9 +329,21 @@ mod tests {
         let face = |id: i32, a: (f32, f32), b: (f32, f32), c: (f32, f32)| crate::types::Face {
             id,
             vertices: [
-                Vec3 { x: a.0, y: a.1, z: 0.0 },
-                Vec3 { x: b.0, y: b.1, z: 0.0 },
-                Vec3 { x: c.0, y: c.1, z: 0.0 },
+                Vec3 {
+                    x: a.0,
+                    y: a.1,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: b.0,
+                    y: b.1,
+                    z: 0.0,
+                },
+                Vec3 {
+                    x: c.0,
+                    y: c.1,
+                    z: 0.0,
+                },
             ],
             crease_ids: Vec::new(),
             decor_ids: Vec::new(),
@@ -293,8 +356,16 @@ mod tests {
             creases: vec![Crease {
                 id: 0,
                 crease_type: CreaseType::Valley,
-                a: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                b: Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+                a: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                b: Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
                 steps: vec![Step {
                     step_no: 1,
                     value: 1.0,
@@ -308,11 +379,19 @@ mod tests {
         };
         let thin = state_at(
             &cp,
-            SolveParams { p: 1.0, thickness: 0.0, base_face: Some(0) },
+            SolveParams {
+                p: 1.0,
+                thickness: 0.0,
+                base_face: Some(0),
+            },
         );
         let thick = state_at(
             &cp,
-            SolveParams { p: 1.0, thickness: 2.0, base_face: Some(0) },
+            SolveParams {
+                p: 1.0,
+                thickness: 2.0,
+                base_face: Some(0),
+            },
         );
         assert_eq!(thin.crease_angles, thick.crease_angles);
         assert_ne!(thin.face_transforms, thick.face_transforms);
@@ -396,9 +475,21 @@ mod tests {
                 crate::types::Face {
                     id: 0,
                     vertices: [
-                        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 5.0, y: -10.0, z: 0.0 },
+                        Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 1.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 5.0,
+                            y: -10.0,
+                            z: 0.0,
+                        },
                     ],
                     crease_ids: Vec::new(),
                     decor_ids: Vec::new(),
@@ -406,9 +497,21 @@ mod tests {
                 crate::types::Face {
                     id: 1,
                     vertices: [
-                        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                        Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+                        Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 0.0,
+                            y: 1.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 1.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
                     ],
                     crease_ids: Vec::new(),
                     decor_ids: Vec::new(),
@@ -449,9 +552,21 @@ mod tests {
                 crate::types::Face {
                     id: 0,
                     vertices: [
-                        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+                        Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 1.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 0.0,
+                            y: 1.0,
+                            z: 0.0,
+                        },
                     ],
                     crease_ids: Vec::new(),
                     decor_ids: Vec::new(),
@@ -459,9 +574,21 @@ mod tests {
                 crate::types::Face {
                     id: 1,
                     vertices: [
-                        Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 1.0, y: 1.0, z: 0.0 },
-                        Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+                        Vec3 {
+                            x: 1.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 1.0,
+                            y: 1.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 0.0,
+                            y: 1.0,
+                            z: 0.0,
+                        },
                     ],
                     crease_ids: Vec::new(),
                     decor_ids: Vec::new(),
@@ -477,6 +604,9 @@ mod tests {
         assert_eq!(state.p, 0.0);
         assert_eq!(state.face_transforms.len(), 2);
         assert_eq!(state.face_transforms[&1], Mat4::identity());
-        assert_eq!(state.face_orders[&0], state.face_orders[&1], "无约束共面面片共享同一层叠序");
+        assert_eq!(
+            state.face_orders[&0], state.face_orders[&1],
+            "无约束共面面片共享同一层叠序"
+        );
     }
 }

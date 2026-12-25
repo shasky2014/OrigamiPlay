@@ -4,11 +4,12 @@
 //!
 //! 顶点布局与 `origami-render::paper` 一致：
 //! - 纸面：位置 vec3f @0 + 法向 vec3f @1 + 层叠序 f32 @2，步长 7 个 f32；
-//! - 折痕 / 装饰线：位置 vec3f @0 + RGBA vec4f @1 + 层叠序 f32 @2，步长 8 个 f32；
+//! - 折痕 / 装饰线：位置 vec3f @0 + RGBA vec4f @1 + 法向 vec3f @2 + 层叠序 f32 @3，步长 11 个 f32；
 //! - 网格地面：位置 vec3f @0 + 颜色 vec3f @1，步长 6 个 f32。
 //!
-//! 层叠序来自 `FoldState.face_orders`（算法 5），着色器据此对 NDC 深度做微小偏移，
-//! 使零厚度折叠时上层面片稳定遮挡下层（真实深度差仍主导不重叠面片的遮挡）。
+//! 层叠序来自 `FoldState.face_orders`（算法 5），着色器据此对 NDC 深度做微小偏移；
+//! 偏移方向随观察纸张的正 / 背面翻转，使零厚度重叠层从两侧都按实际层序遮挡。
+//! 真实深度差仍主导不重叠面片的遮挡。
 //!
 //! 绕序统一为“展开态法向 +z 指向纸张正面”，正 / 背面颜色与光照由着色器按
 //! 法向与视线方向判定（不依赖投影绕序）。
@@ -130,11 +131,7 @@ fn layer_of(state: &FoldState, face_id: i32) -> f32 {
 }
 
 /// 构建纸面顶点数组（每顶点 7 个 f32：位置 xyz + 法向 xyz + 层叠序），输出经 `norm` 归一化。
-pub fn build_paper_mesh(
-    cp: &CreasePattern,
-    state: &FoldState,
-    norm: &ModelTransform,
-) -> Vec<f32> {
+pub fn build_paper_mesh(cp: &CreasePattern, state: &FoldState, norm: &ModelTransform) -> Vec<f32> {
     let mut verts: Vec<f32> = Vec::with_capacity(cp.faces.len() * 3 * 7);
     for face in &cp.faces {
         let a = [face.vertices[0].x, face.vertices[0].y, face.vertices[0].z];
@@ -188,28 +185,26 @@ pub fn build_paper_uv(cp: &CreasePattern, viewbox: (f32, f32)) -> Vec<f32> {
     uvs
 }
 
-/// 构建折痕线顶点数组（每顶点 8 个 f32：位置 xyz + RGBA + 层叠序）。
+/// 构建折痕线顶点数组（每顶点 11 个 f32：位置 xyz + RGBA + 法向 xyz + 层叠序）。
 pub fn build_crease_lines(
     cp: &CreasePattern,
     state: &FoldState,
     opacity: &HashMap<i32, f32>,
     norm: &ModelTransform,
 ) -> Vec<f32> {
-    let mut verts: Vec<f32> = Vec::with_capacity(cp.creases.len() * 2 * 8);
+    let mut verts: Vec<f32> = Vec::with_capacity(cp.creases.len() * 2 * 11);
     for crease in &cp.creases {
         let Some(face_id) = adjacent_face(cp, crease) else {
             continue;
         };
+        let Some(face) = cp.faces.iter().find(|face| face.id == face_id) else {
+            continue;
+        };
         let layer = layer_of(state, face_id);
         let transform = state.face_transforms.get(&face_id).copied();
-        let a = norm.apply(apply(
-            transform,
-            [crease.a.x, crease.a.y, crease.a.z],
-        ));
-        let b = norm.apply(apply(
-            transform,
-            [crease.b.x, crease.b.y, crease.b.z],
-        ));
+        let normal = transformed_face_normal(face, transform, norm);
+        let a = norm.apply(apply(transform, [crease.a.x, crease.a.y, crease.a.z]));
+        let b = norm.apply(apply(transform, [crease.b.x, crease.b.y, crease.b.z]));
         let color = match crease.crease_type {
             CreaseType::Mountain => MOUNTAIN_COLOR,
             CreaseType::Valley => VALLEY_COLOR,
@@ -218,7 +213,8 @@ pub fn build_crease_lines(
         let alpha = opacity.get(&crease.id).copied().unwrap_or(1.0);
         for p in [a, b] {
             verts.extend_from_slice(&[
-                p[0], p[1], p[2], color[0], color[1], color[2], alpha, layer,
+                p[0], p[1], p[2], color[0], color[1], color[2], alpha, normal[0], normal[1],
+                normal[2], layer,
             ]);
         }
     }
@@ -243,7 +239,11 @@ pub fn build_hinge_faces(
         for face in &cp.faces {
             let touches = (0..3).any(|k| {
                 let p = [face.vertices[k].x, face.vertices[k].y, 0.0];
-                let q = [face.vertices[(k + 1) % 3].x, face.vertices[(k + 1) % 3].y, 0.0];
+                let q = [
+                    face.vertices[(k + 1) % 3].x,
+                    face.vertices[(k + 1) % 3].y,
+                    0.0,
+                ];
                 point_segment_distance((p[0], p[1]), (a[0], a[1]), (b[0], b[1])) <= 1e-3
                     && point_segment_distance((q[0], q[1]), (a[0], a[1]), (b[0], b[1])) <= 1e-3
             });
@@ -284,7 +284,7 @@ pub fn build_hinge_faces(
     verts
 }
 
-/// 构建非折痕图形（装饰线）顶点数组，布局与折痕线相同（位置 xyz + RGBA + 层叠序）。
+/// 构建非折痕图形（装饰线）顶点数组，布局与折痕线相同（位置 xyz + RGBA + 法向 xyz + 层叠序）。
 /// 每条装饰线段按三角面片裁剪，跨折痕的线段被切成若干子段，各自使用所属面片的 FK 变换。
 pub fn build_decoration_lines(
     cp: &CreasePattern,
@@ -311,6 +311,7 @@ pub fn build_decoration_lines(
             };
             let layer = layer_of(state, face.id);
             let transform = state.face_transforms.get(&face.id).copied();
+            let normal = transformed_face_normal(face, transform, norm);
             let pa = norm.apply(apply(transform, [a[0], a[1], 0.01]));
             let pb = norm.apply(apply(transform, [b[0], b[1], 0.01]));
             for point in [pa, pb] {
@@ -322,6 +323,9 @@ pub fn build_decoration_lines(
                     DECORATION_COLOR[1],
                     DECORATION_COLOR[2],
                     alpha,
+                    normal[0],
+                    normal[1],
+                    normal[2],
                     layer,
                 ]);
             }
@@ -397,6 +401,21 @@ fn clip_segment_to_triangle(
     Some((at(t_min), at(t_max)))
 }
 
+fn transformed_face_normal(
+    face: &origami_core::types::Face,
+    transform: Option<origami_core::types::Mat4>,
+    norm: &ModelTransform,
+) -> [f32; 3] {
+    let points = face
+        .vertices
+        .map(|vertex| norm.apply(apply(transform, [vertex.x, vertex.y, vertex.z])));
+    let mut normal = normalize(cross(sub(points[1], points[0]), sub(points[2], points[0])));
+    if !normal.iter().all(|value| value.is_finite()) || normal == [0.0, 0.0, 0.0] {
+        normal = [0.0, 0.0, 1.0];
+    }
+    normal
+}
+
 fn adjacent_face(cp: &CreasePattern, crease: &Crease) -> Option<i32> {
     let a = (crease.a.x, crease.a.y);
     let b = (crease.b.x, crease.b.y);
@@ -467,9 +486,21 @@ mod tests {
                 Face {
                     id: 0,
                     vertices: [
-                        Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 50.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 0.0, y: 100.0, z: 0.0 },
+                        Vec3 {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 50.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 0.0,
+                            y: 100.0,
+                            z: 0.0,
+                        },
                     ],
                     crease_ids: vec![],
                     decor_ids: vec![],
@@ -477,9 +508,21 @@ mod tests {
                 Face {
                     id: 1,
                     vertices: [
-                        Vec3 { x: 50.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 100.0, y: 0.0, z: 0.0 },
-                        Vec3 { x: 100.0, y: 100.0, z: 0.0 },
+                        Vec3 {
+                            x: 50.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 100.0,
+                            y: 0.0,
+                            z: 0.0,
+                        },
+                        Vec3 {
+                            x: 100.0,
+                            y: 100.0,
+                            z: 0.0,
+                        },
                     ],
                     crease_ids: vec![],
                     decor_ids: vec![],
@@ -488,8 +531,16 @@ mod tests {
             creases: vec![Crease {
                 id: 0,
                 crease_type: CreaseType::Valley,
-                a: Vec3 { x: 50.0, y: 0.0, z: 0.0 },
-                b: Vec3 { x: 50.0, y: 100.0, z: 0.0 },
+                a: Vec3 {
+                    x: 50.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                b: Vec3 {
+                    x: 50.0,
+                    y: 100.0,
+                    z: 0.0,
+                },
                 steps: vec![],
             }],
             cuts: vec![],

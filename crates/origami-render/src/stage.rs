@@ -540,9 +540,14 @@ impl Stage {
                             shader_location: 1,
                         },
                         wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32,
+                            format: wgpu::VertexFormat::Float32x3,
                             offset: 28,
                             shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32,
+                            offset: 40,
+                            shader_location: 3,
                         },
                     ],
                 })],
@@ -773,7 +778,7 @@ impl Stage {
         let mut lines = build_crease_lines(cp, state, crease_opacity, &norm);
         // 非折痕图形与折痕线共用同一条 ALPHA_BLENDING 线段管线。
         lines.extend(build_decoration_lines(cp, state, crease_opacity, &norm));
-        self.crease_vertex_count = (lines.len() / 8) as u32;
+        self.crease_vertex_count = (lines.len() / 11) as u32;
         if !lines.is_empty() {
             let bytes: Vec<u8> = lines.iter().flat_map(|f| f.to_le_bytes()).collect();
             if bytes.len() as u64 > self.crease_buffer.size() {

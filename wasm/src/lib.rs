@@ -484,7 +484,7 @@ mod tests {
         .unwrap();
         assert_eq!(mesh["paper"].as_array().unwrap().len() % 7, 0, "纸面 7 floats/顶点");
         assert_eq!(mesh["grid"].as_array().unwrap().len() % 6, 0, "网格 6 floats/顶点");
-        assert_eq!(mesh["lines"].as_array().unwrap().len() % 8, 0, "折痕/装饰 8 floats/顶点");
+        assert_eq!(mesh["lines"].as_array().unwrap().len() % 11, 0, "折痕/装饰 11 floats/顶点");
         assert!(!mesh["paper"].as_array().unwrap().is_empty());
         assert_eq!(mesh["span"], MODEL_SPAN);
         assert_eq!(mesh["light"].as_array().unwrap().len(), 3);

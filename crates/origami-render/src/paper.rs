@@ -5,8 +5,8 @@
 //! 保证两端 3D 渲染效果一致。本文件只保留 wgpu 专用的顶点步长与 WGSL 着色器。
 
 pub(crate) use origami_geometry::{
-    build_crease_lines, build_decoration_lines, build_hinge_faces, build_paper_mesh, build_paper_uv,
-    ModelTransform,
+    build_crease_lines, build_decoration_lines, build_hinge_faces, build_paper_mesh,
+    build_paper_uv, ModelTransform,
 };
 pub use origami_geometry::{model_scale, thickness_paper_units, MODEL_SPAN};
 
@@ -16,10 +16,10 @@ pub(crate) const PAPER_VERTEX_STRIDE: u64 = 28;
 /// 纸面 UV 顶点步长（字节）：uv 8。
 pub(crate) const PAPER_UV_STRIDE: u64 = 8;
 
-/// 折痕线顶点步长（字节）：位置 12 + RGBA 16 + 层叠序 4。
-pub(crate) const CREASE_VERTEX_STRIDE: u64 = 32;
+/// 折痕线顶点步长（字节）：位置 12 + RGBA 16 + 法向 12 + 层叠序 4。
+pub(crate) const CREASE_VERTEX_STRIDE: u64 = 44;
 
-/// 每层叠序在 NDC 深度上的偏移（clip.z -= layer * STEP * clip.w）。
+/// 每层叠序在 NDC 深度上的偏移；按观察侧翻转，使纸张正反面显示各自外层。
 ///
 /// 仅用于打破零厚度共面重叠层的深度平局（tie-breaker），**绝不能主导真实几何深度**：
 /// 一旦步长过大，物理上在后面的纸层只要层叠序高就会被拉到前面，把本应完整显示的
@@ -27,12 +27,10 @@ pub(crate) const CREASE_VERTEX_STRIDE: u64 = 32;
 /// 取 2e-6 ≈ 33 ULP/层，31 层累计 6.2e-5 NDC ≈ 0.034 世界单位，既能稳定区分共面层，
 /// 又远小于真实折叠层间距（通常 ≥ 0.1 世界单位），真实几何深度照常决定遮挡。
 const LAYER_DEPTH_STEP: f32 = 0.000002;
-/// 折痕 / 装饰线相对本层面片的固定微偏，须远小于 [`LAYER_DEPTH_STEP`]，
-/// 否则下层折痕线会穿透上层纸面。
+/// 折痕 / 装饰线相对本层面片的固定微偏，须远小于 [`LAYER_DEPTH_STEP`]。
 const CREASE_DEPTH_NUDGE: f32 = 0.0000002;
 
-/// 折痕线着色器：顶点颜色 + alpha 混合；按层叠序偏移深度并略微前移本层，
-/// 避免与纸面共边 z-fighting，同时让下层折痕线被上层纸面遮挡。
+/// 折痕线着色器：按面片法向和视向翻转层叠偏移，让纸张正反面分别显示各自外层。
 pub(crate) fn crease_shader() -> String {
     r#"
 struct Uniforms {
@@ -52,18 +50,36 @@ struct VsOut {
     @location(0) color: vec4<f32>,
 };
 
+fn canonical_plane_normal(normal: vec3<f32>) -> vec3<f32> {
+    var n = normalize(normal);
+    var dominant = n.x;
+    if abs(n.y) > abs(dominant) {
+        dominant = n.y;
+    }
+    if abs(n.z) > abs(dominant) {
+        dominant = n.z;
+    }
+    if dominant < 0.0 {
+        n = -n;
+    }
+    return n;
+}
+
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) layer: f32,
+    @location(2) normal: vec3<f32>,
+    @location(3) layer: f32,
 ) -> VsOut {
     var out: VsOut;
     var pos = position;
     pos.z += u.offset.x;
     var clip = u.view_proj * vec4<f32>(pos, 1.0);
-    // 层叠序 + 固定微偏：折痕线压在本层面片之上，且随层叠序正确遮挡。
-    clip.z -= (layer * __LAYER_STEP__ + __CREASE_NUDGE__) * clip.w;
+    let stack_normal = canonical_plane_normal(normal);
+    let view_side = select(-1.0, 1.0, dot(stack_normal, u.eye.xyz - pos) >= 0.0);
+    // 仅向观察者一侧微偏；背面观察时同时反转层叠顺序和共边微偏。
+    clip.z -= (layer * __LAYER_STEP__ + __CREASE_NUDGE__) * view_side * clip.w;
     out.clip = clip;
     out.color = color;
     return out;
@@ -80,7 +96,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 /// 纸面着色器：按面片法向与视线点积区分正 / 背面配色，加简单漫反射明暗，
 /// 并按展开态 UV 采样 SVG 位图纹理（premultiplied alpha 合成到纸色上）；
-/// 按层叠序偏移 NDC 深度，使零厚度折叠时上层稳定遮挡下层。
+/// 按观察纸张的正 / 背面翻转层叠 NDC 深度偏移，使两侧分别显示各自的外层面片。
 /// 无贴图时绑定 1×1 透明占位纹理，`t.rgb + base*(1-t.a)` 自然退化为纯纸色。
 pub(crate) fn paper_shader() -> String {
     r#"
@@ -108,6 +124,21 @@ struct VsOut {
     @location(2) uv: vec2<f32>,
 };
 
+fn canonical_plane_normal(normal: vec3<f32>) -> vec3<f32> {
+    var n = normalize(normal);
+    var dominant = n.x;
+    if abs(n.y) > abs(dominant) {
+        dominant = n.y;
+    }
+    if abs(n.z) > abs(dominant) {
+        dominant = n.z;
+    }
+    if dominant < 0.0 {
+        n = -n;
+    }
+    return n;
+}
+
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
@@ -119,8 +150,10 @@ fn vs_main(
     var pos = position;
     pos.z += u.offset.x;
     var clip = u.view_proj * vec4<f32>(pos, 1.0);
-    // 层叠序越大越靠上 → NDC 深度越小（越近），稳定压过共面浮点误差。
-    clip.z -= layer * __LAYER_STEP__ * clip.w;
+    // 统一平面法向方向后，根据相机所在侧翻转层序偏移；背面观察时应看到反向层叠。
+    let stack_normal = canonical_plane_normal(normal);
+    let view_side = select(-1.0, 1.0, dot(stack_normal, u.eye.xyz - pos) >= 0.0);
+    clip.z -= layer * __LAYER_STEP__ * view_side * clip.w;
     out.clip = clip;
     out.world_pos = pos;
     out.normal = normal;
